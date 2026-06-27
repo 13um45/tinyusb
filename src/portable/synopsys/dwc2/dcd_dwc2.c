@@ -303,11 +303,11 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall) {
     } else {
       // Stop transmitting packets and NAK IN xfers.
       dep->diepctl |= DIEPCTL_SNAK;
-      while ((dep->diepint & DIEPINT_INEPNE) == 0) {}
+      for (uint32_t t = DWC2_POLL_TIMEOUT; t && (dep->diepint & DIEPINT_INEPNE) == 0; --t) {}
 
       // Disable the endpoint.
       dep->diepctl |= DIEPCTL_EPDIS | stall_mask;
-      while ((dep->diepint & DIEPINT_EPDISD_Msk) == 0) {}
+      for (uint32_t t = DWC2_POLL_TIMEOUT; t && (dep->diepint & DIEPINT_EPDISD_Msk) == 0; --t) {}
 
       dep->diepint = DIEPINT_EPDISD;
     }
@@ -322,14 +322,15 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall) {
     } else {
       // Asserting GONAK is required to STALL an OUT endpoint.
       // Simpler to use polling here, we don't use the "B"OUTNAKEFF interrupt
-      // anyway, and it can't be cleared by user code. If this while loop never
-      // finishes, we have bigger problems than just the stack.
+      // anyway, and it can't be cleared by user code. UTIL-036: an iso OUT EP
+      // never raises BOUTNAKEFF or EPDISD on STM32H7 DWC2; the polls are
+      // bounded so tud_task returns instead of hanging audio at preempt 0.
       dwc2->dctl |= DCTL_SGONAK;
-      while ((dwc2->gintsts & GINTSTS_BOUTNAKEFF_Msk) == 0) {}
+      for (uint32_t t = DWC2_POLL_TIMEOUT; t && (dwc2->gintsts & GINTSTS_BOUTNAKEFF_Msk) == 0; --t) {}
 
       // Ditto here disable the endpoint.
       dep->doepctl |= DOEPCTL_EPDIS | stall_mask;
-      while ((dep->doepint & DOEPINT_EPDISD_Msk) == 0) {}
+      for (uint32_t t = DWC2_POLL_TIMEOUT; t && (dep->doepint & DOEPINT_EPDISD_Msk) == 0; --t) {}
 
       dep->doepint = DOEPINT_EPDISD;
 
@@ -337,6 +338,33 @@ static void edpt_disable(uint8_t rhport, uint8_t ep_addr, bool stall) {
       dwc2->dctl |= DCTL_CGONAK;
     }
   }
+}
+
+// UTIL-036: reset stale ISO OUT endpoint state before re-activation. Unlike
+// edpt_disable(), this performs no disable handshake — the DWC2 core never
+// signals EPDISD or clears EPENA for an iso OUT EP on STM32H7, so any handshake
+// hangs. The caller re-activates immediately. Full register write (not |=)
+// clears all bits including active/enabled state. Ported from upstream tinyusb
+// commit 194d5b219 (gab-k); applied unconditionally for OUT iso (this device's
+// descriptor has constant MPS so upstream's MPS-change gate never fires).
+// noinline keeps the symbol discoverable for the verify_util036_freeze_fix
+// gate — the function is one-shot on enumeration so the bl cost is irrelevant.
+__attribute__((noinline))
+static void edpt_iso_out_reset(uint8_t rhport, uint8_t epnum) {
+  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+  dwc2_dep_t* epout = &dwc2->epout[epnum];
+
+  dwc2->daintmsk &= ~TU_BIT(epnum + DAINT_SHIFT(TUSB_DIR_OUT));
+  epout->doepctl = DOEPCTL_SNAK;
+  epout->doepint = 0xFFFFFFFFu;
+  epout->doeptsiz = 0;
+  epout->doepdma = 0;
+
+  xfer_ctl_t* xfer = XFER_CTL_BASE(epnum, TUSB_DIR_OUT);
+  xfer->buffer = NULL;
+  xfer->ff = NULL;
+  xfer->total_len = 0;
+  xfer->iso_retry = 0;
 }
 
 static uint16_t epin_write_tx_fifo(uint8_t rhport, uint8_t epnum) {
@@ -630,8 +658,17 @@ bool dcd_edpt_iso_alloc(uint8_t rhport, uint8_t ep_addr, uint16_t largest_packet
 }
 
 bool dcd_edpt_iso_activate(uint8_t rhport,  tusb_desc_endpoint_t const * p_endpoint_desc) {
-  // Disable EP to clear potential incomplete transfers
-  edpt_disable(rhport, p_endpoint_desc->bEndpointAddress, false);
+  const uint8_t ep_addr = p_endpoint_desc->bEndpointAddress;
+  // UTIL-036: an iso OUT EP cannot be torn down by edpt_disable()'s handshake
+  // (neither DOEPINT_EPDISD nor EPENA-clear ever signals on STM32H7 DWC2).
+  // Reset its registers directly. Applied unconditionally for OUT — upstream
+  // 194d5b219 gated this on a changed MPS, which never fires for this device's
+  // constant-MPS descriptor. IN keeps edpt_disable() (its handshake completes).
+  if (tu_edpt_dir(ep_addr) == TUSB_DIR_OUT) {
+    edpt_iso_out_reset(rhport, tu_edpt_number(ep_addr));
+  } else {
+    edpt_disable(rhport, ep_addr, false);
+  }
   edpt_activate(rhport, p_endpoint_desc);
   return true;
 }

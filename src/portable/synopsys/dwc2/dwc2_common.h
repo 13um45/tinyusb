@@ -110,4 +110,23 @@ void dfifo_write_packet(dwc2_regs_t* dwc2, uint8_t fifo_num, uint8_t const* src,
 // DMA
 //--------------------------------------------------------------------+
 
+// UTIL-036: bound for DWC2 register-completion poll loops. An isochronous OUT
+// EP's edpt_disable() handshake never completes on STM32H7 DWC2 — both
+// DOEPINT_EPDISD and EPENA-clear are inert. An unbounded poll at NVIC preempt
+// 0 (TIM5 ISR -> tud_task) freezes the audio callback (preempt 1) and BG.
+// Converting the spins to counted loops lets tud_task return even on failure.
+//
+// Worst-case wall-clock when the bound fires: each iteration is one AHB MMIO
+// read (~8-12 cycles on STM32H7 incl. bus arbitration) at 480 MHz, so 2e6 ≈
+// ~32-50 ms per exhausted poll. edpt_disable's OUT branch can exhaust at
+// most two polls (BOUTNAKEFF + EPDISD) ≈ ~60-100 ms; the IN branch likewise
+// (INEPNE + EPDISD). Audio at preempt 1 is starved for that window.
+// Acceptable: this is a one-shot at SET_INTERFACE alt-set (enumeration), not
+// a recurring path, and the prior behavior was infinite. DO NOT redline this
+// constant without re-measuring against the SET_INTERFACE failure-injection
+// path that UTIL-029-b's session handoff used to validate it; tightening it
+// to ≤ ~2e5 (~2-5 ms) is a recorded follow-on in UTIL-036's Out of Scope.
+// 2e6 is the proven-shipping value from the UTIL-029-b freeze investigation.
+#define DWC2_POLL_TIMEOUT 2000000u
+
 #endif
